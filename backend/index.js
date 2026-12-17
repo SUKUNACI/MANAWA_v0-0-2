@@ -462,4 +462,288 @@ apiV1Router.use('/badges', badgeRoutes);
 apiV1Router.use('/referrals', referralRoutes);
 apiV1Router.use('/analytics', analyticsRoutes);
 apiV1Router.use('/analytics', analyticsDistributionRoutes);
-/
+/Q79-Q81: custom metrics, event tracking, user journey
+apiV1Router.use('/analytics', analyticsEventsRoutes);
+// Q82-Q83: funnel analysis, cohort analysis
+apiV1Router.use('/analytics', analyticsFunnelsRoutes);
+// Q84-Q86: retention, churn prediction, revenue
+apiV1Router.use('/analytics', analyticsRetentionRoutes);
+apiV1Router.use('/video-calls', videoCallRoutes);
+apiV1Router.use('/webhooks/geniuspay', webhooksGeniuspayRoutes);
+// Q120-Q124: Mobile-specific endpoints, offline support, sync, conflict resolution, delta sync
+apiV1Router.use('/mobile', mobileRoutes);
+
+// Mount versioned API routes
+app.use('/api/v1', apiV1Router);
+
+// Apply redirect middleware AFTER v1 routes to catch old /api/* paths
+app.use(apiV0Redirect);
+
+// Panel d'administration
+const prismaForIPGuard = require('./config/db');
+const fs = require('fs');
+const adminPanelDir = require('path').join(__dirname, '../backoffice');
+
+// Cache-busting : hash MD5 de dashboard.js calculé au démarrage
+let dashboardHash = 'v1';
+try {
+  const content = fs.readFileSync(require('path').join(adminPanelDir, 'dashboard.js'));
+  dashboardHash = require('crypto').createHash('md5').update(content).digest('hex').slice(0, 8);
+} catch {}
+
+// Restriction IP : lit la liste en DB (AppConfig key=admin_allowed_ips)
+const adminIPGuard = async (req, res, next) => {
+  try {
+    const row = await prismaForIPGuard.appConfig.findUnique({ where: { key: 'admin_allowed_ips' } });
+    let allowedIPs = [];
+    if (row) { try { allowedIPs = JSON.parse(row.value).map(e => e.ip); } catch {} }
+    if (allowedIPs.length === 0) return next();
+    const clientIP = (req.ip || '').replace(/^::ffff:/, '').replace(/^::1$/, '127.0.0.1');
+    if (allowedIPs.includes(clientIP)) return next();
+    logger.warn('[AdminPanel] IP refusée', { clientIP });
+    return res.status(403).send('Accès interdit');
+  } catch { return res.status(503).send('Accès temporairement indisponible'); }
+};
+
+// Auth cookie : login.html, login.js et les assets statiques (.js/.css) sont publics
+const adminPanelAuth = (req, res, next) => {
+  if (req.path === '/login.html' || req.path === '/login.js') return next();
+  if (req.path.match(/\.(js|css|png|jpg|ico|svg|woff2?)(\?.*)?$/)) return next();
+  const token = req.cookies?.adminToken;
+  if (!token) return res.redirect('/admin/login.html');
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.role !== 'ADMIN') return res.redirect('/admin/login.html');
+    next();
+  } catch { return res.redirect('/admin/login.html'); }
+};
+
+// Servir index.html avec hash injecté et Cache-Control no-store
+app.use('/admin', adminIPGuard, adminPanelAuth, (req, res, next) => {
+  if (req.path !== '/' && req.path !== '/index.html') return next();
+  try {
+    let html = fs.readFileSync(require('path').join(adminPanelDir, 'index.html'), 'utf8');
+    html = html.replace(/dashboard\.js(\?v=[^"']*)?/g, 'dashboard.js?v=' + dashboardHash);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(html);
+  } catch { return next(); }
+});
+
+app.use('/admin', adminIPGuard, adminPanelAuth, express.static(adminPanelDir, {
+  setHeaders: (res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  }
+}));
+
+// Health check endpoints (available in both old and new paths for backwards compatibility)
+app.get('/api/health', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.redirect(301, '/api/v1/health');
+});
+
+
+// Redirection QR code profil pro — manawa://pro/:id si app installée, sinon page web
+app.get('/p/:proId', (req, res) => {
+  const { proId } = req.params;
+  if (!/^[a-zA-Z0-9_-]+$/.test(proId)) return res.status(400).send('ID invalide');
+  const deepLink = `manawa://pro/${proId}`;
+  const storeUrl = 'https://play.google.com/store/apps/details?id=com.manawa.app';
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Profil artisan MANAWA</title>
+  <style>
+    body { margin: 0; font-family: sans-serif; background: #0A0D14; color: #fff; display: flex; align-items: center; justify-content: center; height: 100vh; flex-direction: column; gap: 16px; padding: 24px; box-sizing: border-box; text-align: center; }
+    .logo { font-size: 28px; font-weight: 900; color: #F4720B; letter-spacing: 2px; }
+    p { color: rgba(255,255,255,0.65); font-size: 15px; line-height: 1.5; }
+    a.btn { display: inline-block; background: #F4720B; color: #fff; padding: 14px 32px; border-radius: 12px; text-decoration: none; font-weight: 700; font-size: 15px; }
+    a.store { color: rgba(255,255,255,0.45); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="logo">MANAWA</div>
+  <p>Ouvrez ce profil dans l'application MANAWA</p>
+  <a class="btn" href="${deepLink.replace(/"/g, '&quot;')}">Ouvrir dans l'app</a>
+  <a class="store" href="${storeUrl.replace(/"/g, '&quot;')}">Télécharger MANAWA</a>
+  <script>window.location.href = "${deepLink.replace(/"/g, '\\"')}";</script>
+</body>
+</html>`);
+});
+
+// Messagerie temps réel (Socket.IO) — authentification par token JWT
+// NEW: Initialize Socket.IO with complete handler system
+const { initializeSocket } = require('./socket/manager');
+initializeSocket(io);
+
+// Sentry error handler (doit être avant le handler custom)
+if (process.env.SENTRY_DSN) {
+  Sentry.setupExpressErrorHandler(app);
+}
+
+// ERROR #11: Return correct HTTP status codes (400/403/404)
+// Middleware global d'erreurs
+app.use((err, req, res, next) => {
+  logger.error('Unhandled error', { stack: err.stack, message: err.message, status: err.status });
+
+  // Determine the correct status code
+  let statusCode = err.status || 500;
+  if (err.code === 'RESOURCE_NOT_FOUND') statusCode = 404;
+  if (err.code === 'FORBIDDEN') statusCode = 403;
+  if (err.code === 'BAD_REQUEST') statusCode = 400;
+
+  res.status(statusCode).json({ error: 'Erreur interne du serveur' });
+});
+
+const prisma = require('./config/db');
+
+// Inline cron jobs (quote expiry, token cleanup, payment expiry, payment reconciliation)
+// Note: initializeCronJobs() is called in startServer() AFTER server.listen() to avoid blocking health checks
+const { initializeCronJobs } = require('./jobs/cron-jobs');
+
+// ERROR #20: Add admin log retention policy - cleanup logs older than 90 days
+const ADMIN_LOG_RETENTION_DAYS = parseInt(process.env.ADMIN_LOG_RETENTION_DAYS || '90', 10);
+async function cleanupOldAdminLogs() {
+  try {
+    const cutoffDate = new Date(Date.now() - ADMIN_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+    const { count } = await prisma.adminLog.deleteMany({
+      where: { createdAt: { lt: cutoffDate } },
+    });
+    if (count > 0) logger.info('[CRON] Admin logs cleanup', { deletedCount: count, retentionDays: ADMIN_LOG_RETENTION_DAYS });
+  } catch (err) {
+    logger.error('[CRON] Admin logs cleanup error', { error: err?.message });
+  }
+}
+// Q54: Webhook retry scheduler - runs every 30 minutes
+const { webhookRetryScheduler } = require('./jobs/webhook-retry-scheduler');
+async function scheduleWebhookRetries() {
+  try {
+    const result = await webhookRetryScheduler();
+    logger.debug('[CRON] Webhook retry scheduler completed', result);
+  } catch (err) {
+    logger.error('[CRON] Webhook retry scheduler error', { error: err?.message });
+  }
+}
+
+// Q52: Schedule daily payment reconciliation (runs at 00:00 UTC)
+// Checks ALL pending payments and syncs with GeniusPay
+const { schedulePaymentReconciliation } = require('./jobs/payment-reconciliation-daily');
+schedulePaymentReconciliation();
+
+// Backup quotidien de la base de données via l'API Neon branching
+// ⚠️ DÉCALÉ DE 5MIN AU DÉMARRAGE POUR NE PAS BLOQUER LE SERVEUR
+const { createDailyBackupBranch } = require('./utils/dbBackup');
+setInterval(createDailyBackupBranch, 24 * 60 * 60 * 1000);
+// Appel ASYNCHRONE et décalé (pas au boot, sinon timeout Render)
+setTimeout(() => {
+  createDailyBackupBranch().catch(err => logger.error('[Backup] Startup error', { error: err.message }));
+}, 5 * 60 * 1000);
+
+const { seedConfig, ensureSuperAdmin } = require('./utils/appConfig');
+
+const PORT = process.env.PORT || 4000;
+
+async function startServer() {
+  try {
+    // ERROR #25: Validate environment variables at startup (non-fatal on Render)
+    const requiredEnvVars = ['DATABASE_URL', 'JWT_SECRET', 'NODE_ENV'];
+    const missingVars = requiredEnvVars.filter(v => !process.env[v]);
+    if (missingVars.length > 0) {
+      if (process.env.RENDER) {
+        logger.warn('⚠️  Missing env vars on Render (startup continues)', { missing: missingVars });
+      } else {
+        logger.error('FATAL: Missing required environment variables', { missing: missingVars });
+        process.exit(1);
+      }
+    }
+
+    // Initialize Redis cache (required for health check and production features)
+    const { initializeRedis } = require('./config/redis');
+    await initializeRedis();
+
+    server.listen(PORT, '0.0.0.0', () => {
+      logger.info('✅ Server listening', { port: PORT, host: '0.0.0.0' });
+
+      // Initialize workers AFTER server is listening (non-blocking)
+      // Bull queue.process() returns a Promise that blocks indefinitely if not properly handled
+      // Start workers in background but DO NOT await (they listen to Redis in background)
+      setImmediate(() => {
+        try {
+          const { initializeWorkers } = require('./jobs/workers');
+          initializeWorkers().catch(err => {
+            logger.error('[Boot] Workers initialization background error', { error: err.message });
+          });
+        } catch (err) {
+          logger.error('[Boot] Workers initialization failed', { error: err.message });
+        }
+      });
+
+      // Initialize cron jobs AFTER server is listening (non-blocking)
+      // This prevents slow cron queries from blocking health check responses
+      setImmediate(() => {
+        try {
+          initializeCronJobs();
+        } catch (err) {
+          logger.error('[Boot] Cron jobs initialization failed', { error: err.message });
+        }
+      });
+
+      // Background initialization tasks (fire-and-forget)
+      setImmediate(async () => {
+        logger.info('[Boot] Background init started (seedConfig + ensureSuperAdmin + Bull test)');
+        try {
+          logger.info('[Boot] Calling seedConfig()...');
+          await seedConfig().catch(err => logger.error('[Config] Seed error', { error: err.message, code: err.code, syscall: err.syscall }));
+          logger.info('[Boot] seedConfig() completed');
+
+          logger.info('[Boot] Calling ensureSuperAdmin()...');
+          await ensureSuperAdmin().catch(err => logger.error('[Boot] ensureSuperAdmin error', { error: err.message, code: err.code, syscall: err.syscall }));
+          logger.info('[Boot] ensureSuperAdmin() completed');
+
+          // Test Bull queue connections (diagnostic job processing removed for production)
+          logger.info('[Boot] Testing Bull queues...');
+          const { testBullQueues } = require('./config/bull-startup-test');
+          await testBullQueues();
+        } catch (err) {
+          logger.warn('[Boot] Background init error', { error: err.message });
+        }
+      });
+
+      // Admin log cleanup CRON (requires DB — runs only after server started)
+      setInterval(cleanupOldAdminLogs, 24 * 60 * 60 * 1000);
+      cleanupOldAdminLogs();
+
+      // Webhook retry scheduler (requires DB — runs only after server started)
+      setTimeout(scheduleWebhookRetries, 10 * 1000);
+      setInterval(scheduleWebhookRetries, 30 * 60 * 1000);
+    });
+
+    // Graceful shutdown
+    process.on('SIGTERM', async () => {
+      logger.info('Shutting down MANAWA server...');
+      server.close(() => {
+        logger.info('Server stopped');
+      });
+      try {
+        const { shutdownWorkers } = require('./jobs/workers');
+        await shutdownWorkers();
+      } catch (err) {
+        logger.error('Error shutting down workers', { error: err.message });
+      }
+      await redis.disconnect();
+      process.exit(0);
+    });
+  } catch (error) {
+    logger.error('Server startup failed', { error: error.message });
+    process.exit(1);
+  }
+}
+
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = server;
