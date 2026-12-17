@@ -4,20 +4,22 @@ const { getConfig } = require('./third-party-api-config');
 
 let redisClient = null;
 let inMemoryCache = null;
-let useInMemory = false;
-let redisConfigured = false; // Track if REDIS_URL was provided (distinguishes intentional in-memory vs failover)
+let useInMemory = true;
+let redisConfigured = false;
+let initializationPromise = null;
 
-// Get configuration
 const config = getConfig('redis');
 const cbConfig = config?.circuitBreaker || {};
-
-// Initialize Circuit Breaker for Redis
 const circuitBreaker = new CircuitBreaker({
   serviceName: 'Redis',
   ...cbConfig,
 });
 
-// In-memory fallback cache with TTL support
+const CONNECTION_TIMEOUT_MS = Math.max(
+  1000,
+  Number.parseInt(process.env.REDIS_CONNECT_TIMEOUT || '5000', 10) || 5000
+);
+
 class InMemoryCache {
   constructor() {
     this.cache = new Map();
@@ -29,292 +31,283 @@ class InMemoryCache {
   }
 
   async set(key, value, ttl = 3600) {
-    this.cache.set(key, value);
+    const seconds = Number.isFinite(Number(ttl)) ? Math.max(0, Number(ttl)) : 3600;
+    if (this.timers.has(key)) clearTimeout(this.timers.get(key));
 
-    // Clear existing timer
-    if (this.timers.has(key)) {
-      clearTimeout(this.timers.get(key));
+    if (seconds === 0) {
+      await this.delete(key);
+      return;
     }
 
-    // Set new expiration timer
+    this.cache.set(key, value);
     const timer = setTimeout(() => {
       this.cache.delete(key);
       this.timers.delete(key);
-    }, ttl * 1000);
+    }, seconds * 1000);
 
+    // Expiration timers must not keep a test process or worker alive.
+    if (typeof timer.unref === 'function') timer.unref();
     this.timers.set(key, timer);
   }
 
   async delete(key) {
     this.cache.delete(key);
-    if (this.timers.has(key)) {
-      clearTimeout(this.timers.get(key));
-      this.timers.delete(key);
-    }
+    const timer = this.timers.get(key);
+    if (timer) clearTimeout(timer);
+    this.timers.delete(key);
   }
 
   async deletePattern(pattern) {
-    const regex = new RegExp(`^${pattern.replace(/\*/g, '.*')}$`);
-    const keysToDelete = Array.from(this.cache.keys()).filter(key => regex.test(key));
-
-    keysToDelete.forEach(key => {
-      this.cache.delete(key);
-      if (this.timers.has(key)) {
-        clearTimeout(this.timers.get(key));
-        this.timers.delete(key);
-      }
-    });
-
-    return keysToDelete.length;
+    // Convert Redis-style * wildcards to a safely escaped regular expression.
+    const escaped = String(pattern).replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`^${escaped.replace(/\*/g, '.*')}$`);
+    const keys = Array.from(this.cache.keys()).filter((key) => regex.test(key));
+    await Promise.all(keys.map((key) => this.delete(key)));
+    return keys.length;
   }
 
   async clear() {
-    this.timers.forEach(timer => clearTimeout(timer));
+    for (const timer of this.timers.values()) clearTimeout(timer);
     this.cache.clear();
     this.timers.clear();
   }
 }
 
-// Initialize with InMemoryCache immediately so module-level calls work before initializeRedis()
 inMemoryCache = new InMemoryCache();
 
-// Initialize Redis (test connection only, no automatic retries)
-async function initializeRedis() {
-  const redisUrl = (process.env.REDIS_URL || '').trim();
-
-  if (!redisUrl) {
-    const nodeEnv = process.env.NODE_ENV || 'development';
-    if (nodeEnv === 'production') {
-      logger.error('[Redis] FATAL: REDIS_URL not configured in production. Startup aborted.');
-      throw new Error('[Redis] REDIS_URL is required in production. In-memory fallback is not safe for production use.');
-    }
-    logger.info('[Redis] REDIS_URL not configured, using in-memory cache fallback (development mode)');
-    redisConfigured = false;
-    useInMemory = true;
-    inMemoryCache = new InMemoryCache();
-    return;
-  }
-
-  redisConfigured = true; // REDIS_URL was provided
-
-  try {
-    const redis = require('redis');
-    // Note: REDIS_URL must use rediss:// scheme for TLS (not redis://)
-    // TLS is determined by the URL scheme, not socket config
-    logger.info('[Redis] Attempting connection to Redis', { url: redisUrl.replace(/:[^:/@]*@/, ':***@') });
-
-    redisClient = redis.createClient({
-      url: redisUrl,
-      socket: {
-        connectTimeout: 5000,
-      },
+function switchToMemoryFallback(reason) {
+  useInMemory = true;
+  if (reason) {
+    logger.warn('[Redis] In-memory fallback enabled', {
+      reason: reason.message || String(reason),
+      configured: redisConfigured,
     });
-
-    redisClient.on('connect', () => {
-      logger.info('[Redis] Connected ✅');
-      useInMemory = false;
-    });
-
-    redisClient.on('error', (err) => {
-      logger.warn('[Redis] Connection error', { error: err.message, code: err.code, errno: err.errno });
-      useInMemory = true;
-    });
-
-    // Connect with timeout
-    logger.info('[Redis] Calling redis.connect()...');
-    const connectPromise = redisClient.connect();
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Redis connection timeout after 10 seconds')), 10000)
-    );
-
-    try {
-      await Promise.race([connectPromise, timeoutPromise]);
-      logger.info('[Redis] Redis initialized successfully');
-    } catch (err) {
-      logger.error('[Redis] FATAL: Connection failed', { error: err.message, code: err.code, syscall: err.syscall, address: err.address, port: err.port });
-      redisClient = null;
-      throw new Error(`[Redis] Failed to connect to Redis at startup: ${err.message}`);
-    }
-  } catch (err) {
-    logger.error('[Redis] FATAL: Initialization error but REDIS_URL was configured. Startup aborted.', { error: err.message });
-    throw err;
   }
 }
 
-// Get value from cache (Redis or in-memory)
+async function destroyClient(client) {
+  if (!client) return;
+  try {
+    // node-redis v6 exposes destroy(); it closes the socket without reconnecting.
+    if (typeof client.destroy === 'function') {
+      client.destroy();
+    } else if (client.isOpen && typeof client.quit === 'function') {
+      await client.quit();
+    }
+  } catch (error) {
+    logger.debug('[Redis] Client cleanup failed', { error: error.message });
+  }
+}
+
+async function initializeRedis() {
+  if (redisClient?.isReady) {
+    useInMemory = false;
+    return redisClient;
+  }
+  if (initializationPromise) return initializationPromise;
+
+  initializationPromise = (async () => {
+    const redisUrl = (process.env.REDIS_URL || '').trim();
+    const nodeEnv = process.env.NODE_ENV || 'development';
+    redisConfigured = Boolean(redisUrl);
+
+    if (!redisUrl) {
+      if (nodeEnv === 'production') {
+        const error = new Error('[Redis] REDIS_URL is required in production.');
+        logger.error(error.message);
+        throw error;
+      }
+      switchToMemoryFallback();
+      logger.info('[Redis] REDIS_URL absent; using in-memory cache.');
+      return null;
+    }
+
+    let candidate = null;
+    let timeoutHandle = null;
+
+    try {
+      const redis = require('redis');
+      logger.info('[Redis] Connecting to configured Redis endpoint.');
+
+      candidate = redis.createClient({
+        url: redisUrl,
+        socket: {
+          connectTimeout: CONNECTION_TIMEOUT_MS,
+          // Do not keep retrying an invalid/unreachable DNS endpoint in CI or at startup.
+          reconnectStrategy: false,
+        },
+        disableOfflineQueue: true,
+      });
+
+      candidate.on('error', (error) => {
+        // The listener prevents node-redis EventEmitter errors from becoming unhandled.
+        logger.warn('[Redis] Client error', {
+          error: error.message,
+          code: error.code,
+          syscall: error.syscall,
+        });
+        if (redisClient === candidate && !candidate.isReady) {
+          switchToMemoryFallback(error);
+        }
+      });
+
+      candidate.on('ready', () => {
+        if (redisClient === candidate) {
+          useInMemory = false;
+          logger.info('[Redis] Connection ready.');
+        }
+      });
+
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutHandle = setTimeout(
+          () => reject(new Error(`Redis connection timeout after ${CONNECTION_TIMEOUT_MS}ms`)),
+          CONNECTION_TIMEOUT_MS + 1000
+        );
+        if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
+      });
+
+      await Promise.race([candidate.connect(), timeoutPromise]);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+
+      redisClient = candidate;
+      useInMemory = false;
+      logger.info('[Redis] Initialized successfully.');
+      return redisClient;
+    } catch (error) {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      await destroyClient(candidate);
+      if (redisClient === candidate) redisClient = null;
+
+      switchToMemoryFallback(error);
+      if (nodeEnv === 'production') {
+        logger.error('[Redis] Connection failed in production; startup cannot continue.', {
+          error: error.message,
+          code: error.code,
+        });
+        throw new Error(`[Redis] Unable to connect to configured Redis: ${error.message}`);
+      }
+
+      logger.warn('[Redis] Connection unavailable; continuing with in-memory cache outside production.', {
+        error: error.message,
+        code: error.code,
+      });
+      return null;
+    }
+  })();
+
+  try {
+    return await initializationPromise;
+  } finally {
+    initializationPromise = null;
+  }
+}
+
 async function get(key) {
-  if (useInMemory || !redisClient) {
+  if (useInMemory || !redisClient?.isReady) return inMemoryCache.get(key);
+
+  try {
+    return await circuitBreaker.execute(async () => {
+      const value = await redisClient.get(key);
+      if (value === null) return null;
+      try { return JSON.parse(value); } catch { return value; }
+    });
+  } catch (error) {
+    switchToMemoryFallback(error);
     return inMemoryCache.get(key);
   }
-
-  return circuitBreaker.execute(async () => {
-    try {
-      const value = await redisClient.get(key);
-      if (!value) return null;
-
-      try {
-        return JSON.parse(value);
-      } catch {
-        return value;
-      }
-    } catch (err) {
-      logger.warn('[Redis] Get error, using in-memory', { key, error: err.message });
-      useInMemory = true;
-      return inMemoryCache.get(key);
-    }
-  }).catch(err => {
-    // If circuit breaker is open, fallback to in-memory
-    if (err.code === 'CIRCUIT_BREAKER_OPEN') {
-      logger.warn('[Redis] Circuit breaker open, using in-memory cache', { key });
-      useInMemory = true;
-      return inMemoryCache.get(key);
-    }
-    throw err;
-  });
 }
 
-// Set value in cache (Redis or in-memory)
 async function set(key, value, ttl = 3600) {
-  if (useInMemory || !redisClient) {
-    return inMemoryCache.set(key, value, ttl);
-  }
+  if (useInMemory || !redisClient?.isReady) return inMemoryCache.set(key, value, ttl);
 
-  return circuitBreaker.execute(async () => {
-    try {
+  try {
+    await circuitBreaker.execute(async () => {
       const serialized = typeof value === 'string' ? value : JSON.stringify(value);
-      await redisClient.setEx(key, ttl, serialized);
-    } catch (err) {
-      logger.warn('[Redis] Set error, using in-memory', { key, error: err.message });
-      useInMemory = true;
-      inMemoryCache.set(key, value, ttl);
-    }
-  }).catch(err => {
-    // If circuit breaker is open, fallback to in-memory
-    if (err.code === 'CIRCUIT_BREAKER_OPEN') {
-      logger.warn('[Redis] Circuit breaker open, using in-memory cache', { key });
-      useInMemory = true;
-      inMemoryCache.set(key, value, ttl);
-      return;
-    }
-    throw err;
-  });
-}
-
-// Delete key from cache
-async function deleteKey(key) {
-  if (useInMemory || !redisClient) {
-    return inMemoryCache.delete(key);
+      const seconds = Math.max(1, Math.floor(Number(ttl) || 3600));
+      await redisClient.setEx(key, seconds, serialized);
+    });
+  } catch (error) {
+    switchToMemoryFallback(error);
+    await inMemoryCache.set(key, value, ttl);
   }
-
-  return circuitBreaker.execute(async () => {
-    try {
-      await redisClient.del(key);
-    } catch (err) {
-      logger.warn('[Redis] Delete error, using in-memory', { key, error: err.message });
-      useInMemory = true;
-      inMemoryCache.delete(key);
-    }
-  }).catch(err => {
-    // If circuit breaker is open, fallback to in-memory
-    if (err.code === 'CIRCUIT_BREAKER_OPEN') {
-      logger.warn('[Redis] Circuit breaker open, using in-memory cache', { key });
-      useInMemory = true;
-      inMemoryCache.delete(key);
-      return;
-    }
-    throw err;
-  });
 }
 
-// Delete keys matching pattern (e.g., user:123:* or projects:*:comments)
+async function deleteKey(key) {
+  if (useInMemory || !redisClient?.isReady) return inMemoryCache.delete(key);
+
+  try {
+    await circuitBreaker.execute(() => redisClient.del(key));
+  } catch (error) {
+    switchToMemoryFallback(error);
+    await inMemoryCache.delete(key);
+  }
+}
+
 async function deletePattern(pattern) {
-  if (useInMemory || !redisClient) {
+  if (useInMemory || !redisClient?.isReady) return inMemoryCache.deletePattern(pattern);
+
+  try {
+    return await circuitBreaker.execute(async () => {
+      const keys = await redisClient.keys(pattern);
+      if (keys.length) await redisClient.del(keys);
+      return keys.length;
+    });
+  } catch (error) {
+    switchToMemoryFallback(error);
     return inMemoryCache.deletePattern(pattern);
   }
-
-  return circuitBreaker.execute(async () => {
-    try {
-      const keys = await redisClient.keys(pattern);
-      if (keys.length > 0) {
-        await redisClient.del(keys);
-      }
-      return keys.length;
-    } catch (err) {
-      logger.warn('[Redis] Pattern delete error, using in-memory', { pattern, error: err.message });
-      useInMemory = true;
-      return inMemoryCache.deletePattern(pattern);
-    }
-  }).catch(err => {
-    // If circuit breaker is open, fallback to in-memory
-    if (err.code === 'CIRCUIT_BREAKER_OPEN') {
-      logger.warn('[Redis] Circuit breaker open, using in-memory cache', { pattern });
-      useInMemory = true;
-      return inMemoryCache.deletePattern(pattern);
-    }
-    throw err;
-  });
 }
 
-// Clear entire cache
 async function clear() {
-  if (useInMemory || !redisClient) {
-    return inMemoryCache.clear();
-  }
+  if (useInMemory || !redisClient?.isReady) return inMemoryCache.clear();
 
-  return circuitBreaker.execute(async () => {
-    try {
-      await redisClient.flushDb();
-    } catch (err) {
-      logger.warn('[Redis] Clear error, using in-memory', { error: err.message });
-      useInMemory = true;
-      inMemoryCache.clear();
-    }
-  }).catch(err => {
-    // If circuit breaker is open, fallback to in-memory
-    if (err.code === 'CIRCUIT_BREAKER_OPEN') {
-      logger.warn('[Redis] Circuit breaker open, using in-memory cache');
-      useInMemory = true;
-      inMemoryCache.clear();
-      return;
-    }
-    throw err;
-  });
+  try {
+    await circuitBreaker.execute(() => redisClient.flushDb());
+  } catch (error) {
+    switchToMemoryFallback(error);
+    await inMemoryCache.clear();
+  }
 }
 
-// Graceful shutdown
 async function disconnect() {
-  if (redisClient) {
-    try {
-      await redisClient.quit();
-      logger.info('[Redis] Disconnected');
-    } catch (err) {
-      logger.error('[Redis] Disconnect error', { error: err.message });
-    }
-  }
-  if (inMemoryCache) {
-    inMemoryCache.clear();
-  }
+  const client = redisClient;
+  redisClient = null;
+  initializationPromise = null;
+  useInMemory = true;
+
+  await destroyClient(client);
+  if (inMemoryCache) await inMemoryCache.clear();
+  circuitBreaker.reset();
+  logger.info('[Redis] Disconnected; in-memory fallback is active.');
 }
 
-// Health check
 async function healthCheck() {
-  if (useInMemory) {
+  if (useInMemory || !redisClient?.isReady) {
     if (redisConfigured) {
-      return { status: 'degraded', mode: 'in-memory-fallback', message: 'Redis connection failed, using in-memory cache' };
+      return {
+        status: 'degraded',
+        mode: 'in-memory-fallback',
+        message: 'Redis is configured but unavailable; in-memory cache is active.',
+      };
     }
-    return { status: 'ok', mode: 'in-memory-fallback', message: 'In-memory cache active (Redis not configured)' };
+    return {
+      status: 'ok',
+      mode: 'in-memory-fallback',
+      message: 'In-memory cache active; Redis is not configured.',
+    };
   }
 
   try {
-    if (redisClient) {
-      await redisClient.ping();
-      return { status: 'ok', mode: 'redis', message: 'Redis cache active' };
-    }
-  } catch (err) {
-    return { status: 'degraded', mode: 'in-memory-fallback', message: `Redis unavailable: ${err.message}` };
+    await redisClient.ping();
+    return { status: 'ok', mode: 'redis', message: 'Redis cache active.' };
+  } catch (error) {
+    switchToMemoryFallback(error);
+    return {
+      status: 'degraded',
+      mode: 'in-memory-fallback',
+      message: `Redis unavailable: ${error.message}`,
+    };
   }
-
-  return { status: 'degraded', mode: 'in-memory-fallback', message: 'Redis not initialized' };
 }
 
 module.exports = {
@@ -326,10 +319,9 @@ module.exports = {
   clear,
   disconnect,
   healthCheck,
-  // Expose circuit breaker for monitoring/testing
   circuitBreaker,
-  // Track whether Redis was configured (for health check distinction)
   get isRedisConfigured() {
     return redisConfigured;
   },
 };
+      
