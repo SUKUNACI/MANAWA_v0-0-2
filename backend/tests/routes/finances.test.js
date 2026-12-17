@@ -301,7 +301,7 @@ describe('GET /api/finances/summary', () => {
     expect(res.body.monthlyRevenue).toBe(0);
   });
 
-  test('should only count COMPLETED payments in revenue', async () => {
+  test('should only count succeeded (completed) payments in revenue', async () => {
     prisma.payment.aggregate
       .mockResolvedValueOnce({ _sum: { amount: 1000000 } })
       .mockResolvedValueOnce({ _sum: { amount: 150000 } })
@@ -314,10 +314,10 @@ describe('GET /api/finances/summary', () => {
 
     expect(res.status).toBe(200);
 
-    // Verify status filter was applied
+    // Verify status filter was applied (GeniusPay status: 'succeeded')
     const calls = prisma.payment.aggregate.mock.calls;
-    expect(calls[0][0].where.status).toBe('COMPLETED');
-    expect(calls[1][0].where.status).toBe('COMPLETED');
+    expect(calls[0][0].where.status).toBe('succeeded');
+    expect(calls[1][0].where.status).toBe('succeeded');
   });
 
   test('should filter monthly revenue by 30-day window', async () => {
