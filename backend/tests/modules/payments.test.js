@@ -1,11 +1,18 @@
 const PaymentsModule = require('../../modules/payments');
+const geniuspay = require('../../utils/geniuspay');
+
+// GeniusPay remplace Stripe : on simule uniquement l'appel de remboursement.
+jest.mock('../../utils/geniuspay', () => ({
+  refundPayment: jest.fn(),
+}));
 
 describe('PaymentsModule', () => {
   let prisma;
-  let stripe;
   let paymentsModule;
 
   beforeEach(() => {
+    jest.clearAllMocks();
+
     prisma = {
       booking: {
         findUnique: jest.fn(),
@@ -20,28 +27,30 @@ describe('PaymentsModule', () => {
       },
     };
 
-    stripe = {
-      paymentIntents: { create: jest.fn() },
-      refunds: { create: jest.fn() },
-    };
-
-    paymentsModule = new PaymentsModule(prisma, stripe);
+    paymentsModule = new PaymentsModule(prisma);
   });
 
   describe('getStatuses', () => {
-    test('returns all payment statuses', () => {
+    test('returns all payment statuses (GeniusPay, lowercase)', () => {
       const statuses = paymentsModule.getStatuses();
 
-      expect(statuses.PENDING).toBe('PENDING');
-      expect(statuses.PROCESSING).toBe('PROCESSING');
-      expect(statuses.COMPLETED).toBe('COMPLETED');
-      expect(statuses.FAILED).toBe('FAILED');
-      expect(statuses.REFUNDED).toBe('REFUNDED');
+      expect(statuses.PENDING).toBe('pending');
+      expect(statuses.SUCCEEDED).toBe('succeeded');
+      expect(statuses.FAILED).toBe('failed');
+      expect(statuses.CANCELLED).toBe('cancelled');
+      expect(statuses.EXPIRED).toBe('expired');
+      expect(statuses.REFUNDED).toBe('refunded');
+    });
+
+    test('COMPLETED is a backward-compatible alias of SUCCEEDED', () => {
+      const statuses = paymentsModule.getStatuses();
+
+      expect(statuses.COMPLETED).toBe(statuses.SUCCEEDED);
     });
   });
 
   describe('createPaymentIntent', () => {
-    test('creates payment in PENDING status', async () => {
+    test('creates payment in pending status', async () => {
       prisma.booking.findUnique.mockResolvedValue({
         id: 'booking-1',
         clientId: 'client-1',
@@ -50,7 +59,7 @@ describe('PaymentsModule', () => {
       const mockPayment = {
         id: 'payment-1',
         bookingId: 'booking-1',
-        status: 'PENDING',
+        status: 'pending',
         amount: 100,
       };
       prisma.payment.create.mockResolvedValue(mockPayment);
@@ -62,11 +71,11 @@ describe('PaymentsModule', () => {
         description: 'Booking payment',
       });
 
-      expect(result.status).toBe('PENDING');
+      expect(result.status).toBe('pending');
       expect(prisma.payment.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
-            status: 'PENDING',
+            status: 'pending',
             amount: 100,
           }),
         })
@@ -85,105 +94,56 @@ describe('PaymentsModule', () => {
     });
   });
 
-  describe('processPayment', () => {
-    test('processes payment successfully (mock mode)', async () => {
+  describe('processPayment (deprecated, kept for backward compatibility)', () => {
+    test('marks the payment as succeeded in a single update', async () => {
       const mockPayment = {
         id: 'payment-1',
         amount: 100,
         currency: 'EUR',
-        status: 'PENDING',
+        status: 'pending',
       };
-
       prisma.payment.findUnique.mockResolvedValue(mockPayment);
-      prisma.payment.update.mockResolvedValueOnce({ status: 'PROCESSING' });
 
-      const completedPayment = { ...mockPayment, status: 'COMPLETED', completedAt: new Date() };
-      prisma.payment.update.mockResolvedValueOnce(completedPayment);
+      const completedPayment = { ...mockPayment, status: 'succeeded', completedAt: new Date() };
+      prisma.payment.update.mockResolvedValue(completedPayment);
 
       const result = await paymentsModule.processPayment('payment-1', {});
 
-      expect(result.status).toBe('COMPLETED');
-      expect(prisma.payment.update).toHaveBeenCalledTimes(2);
-    });
-
-    test('processes payment with Stripe', async () => {
-      const mockPayment = {
-        id: 'payment-1',
-        amount: 100,
-        currency: 'EUR',
-        status: 'PENDING',
-      };
-
-      prisma.payment.findUnique.mockResolvedValue(mockPayment);
-      prisma.payment.update.mockResolvedValueOnce({ status: 'PROCESSING' });
-
-      stripe.paymentIntents.create.mockResolvedValue({
-        id: 'pi_12345',
-        status: 'succeeded',
-      });
-
-      const completedPayment = {
-        ...mockPayment,
-        status: 'COMPLETED',
-        stripePaymentIntentId: 'pi_12345',
-      };
-      prisma.payment.update.mockResolvedValueOnce(completedPayment);
-
-      const result = await paymentsModule.processPayment('payment-1', {
-        stripeToken: 'tok_test',
-      });
-
-      expect(result.status).toBe('COMPLETED');
-      expect(result.stripePaymentIntentId).toBe('pi_12345');
-      expect(stripe.paymentIntents.create).toHaveBeenCalled();
-    });
-
-    test('marks payment as FAILED on Stripe error', async () => {
-      const mockPayment = {
-        id: 'payment-1',
-        amount: 100,
-        currency: 'EUR',
-        status: 'PENDING',
-      };
-
-      prisma.payment.findUnique.mockResolvedValue(mockPayment);
-      prisma.payment.update.mockResolvedValueOnce({ status: 'PROCESSING' });
-
-      stripe.paymentIntents.create.mockRejectedValue(new Error('Stripe error'));
-
-      const failedPayment = {
-        ...mockPayment,
-        status: 'FAILED',
-        errorMessage: 'Stripe error',
-      };
-      prisma.payment.update.mockResolvedValueOnce(failedPayment);
-
-      await expect(
-        paymentsModule.processPayment('payment-1', { stripeToken: 'tok_test' })
-      ).rejects.toThrow('Stripe error');
-
+      expect(result.status).toBe('succeeded');
+      expect(prisma.payment.update).toHaveBeenCalledTimes(1);
       expect(prisma.payment.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ status: 'FAILED' }),
+          where: { id: 'payment-1' },
+          data: expect.objectContaining({ status: 'succeeded' }),
         })
       );
+    });
+
+    test('throws error if payment not found', async () => {
+      prisma.payment.findUnique.mockResolvedValue(null);
+
+      await expect(
+        paymentsModule.processPayment('missing', {})
+      ).rejects.toThrow('Payment not found');
+      expect(prisma.payment.update).not.toHaveBeenCalled();
     });
   });
 
   describe('refundPayment', () => {
-    test('refunds completed payment', async () => {
+    test('refunds a succeeded payment through GeniusPay', async () => {
       const mockPayment = {
         id: 'payment-1',
-        status: 'COMPLETED',
-        stripePaymentIntentId: 'pi_12345',
+        status: 'succeeded',
+        amount: 100,
+        geniuspayRef: 'gp-ref-12345',
       };
 
       prisma.payment.findUnique.mockResolvedValue(mockPayment);
-      stripe.refunds.create.mockResolvedValue({ id: 're_12345' });
+      geniuspay.refundPayment.mockResolvedValue({ id: 'gp-refund-1' });
 
       const refundedPayment = {
         ...mockPayment,
-        status: 'REFUNDED',
+        status: 'refunded',
         refundReason: 'Customer request',
         refundedAt: new Date(),
       };
@@ -193,101 +153,62 @@ describe('PaymentsModule', () => {
         reason: 'Customer request',
       });
 
-      expect(result.status).toBe('REFUNDED');
-      expect(stripe.refunds.create).toHaveBeenCalled();
+      expect(result.status).toBe('refunded');
+      expect(geniuspay.refundPayment).toHaveBeenCalledWith('gp-ref-12345', 100, 'Customer request');
+      expect(prisma.payment.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: 'refunded',
+            refundReason: 'Customer request',
+          }),
+        })
+      );
     });
 
-    test('throws error if payment not completed', async () => {
+    test('throws error if payment not succeeded', async () => {
       prisma.payment.findUnique.mockResolvedValue({
         id: 'payment-1',
-        status: 'PENDING',
+        status: 'pending',
       });
 
       await expect(
         paymentsModule.refundPayment('payment-1', { reason: 'Test' })
-      ).rejects.toThrow('Only completed payments can be refunded');
+      ).rejects.toThrow('Only succeeded payments can be refunded');
+      expect(geniuspay.refundPayment).not.toHaveBeenCalled();
     });
 
-    test('handles Stripe refund error', async () => {
-      const mockPayment = {
+    test('throws error if payment has no GeniusPay reference', async () => {
+      prisma.payment.findUnique.mockResolvedValue({
         id: 'payment-1',
-        status: 'COMPLETED',
-        stripePaymentIntentId: 'pi_12345',
-      };
-
-      prisma.payment.findUnique.mockResolvedValue(mockPayment);
-      stripe.refunds.create.mockRejectedValue(new Error('Stripe refund failed'));
+        status: 'succeeded',
+        amount: 100,
+        geniuspayRef: null,
+      });
 
       await expect(
         paymentsModule.refundPayment('payment-1', { reason: 'Test' })
-      ).rejects.toThrow('Stripe refund failed');
+      ).rejects.toThrow('Payment has no GeniusPay reference for refund');
+      expect(geniuspay.refundPayment).not.toHaveBeenCalled();
+    });
+
+    test('handles GeniusPay refund error without updating the payment', async () => {
+      prisma.payment.findUnique.mockResolvedValue({
+        id: 'payment-1',
+        status: 'succeeded',
+        amount: 100,
+        geniuspayRef: 'gp-ref-12345',
+      });
+      geniuspay.refundPayment.mockRejectedValue(new Error('GeniusPay refund failed'));
+
+      await expect(
+        paymentsModule.refundPayment('payment-1', { reason: 'Test' })
+      ).rejects.toThrow('GeniusPay refund failed');
+      expect(prisma.payment.update).not.toHaveBeenCalled();
     });
   });
 
-  describe('handleStripeWebhook', () => {
-    test('handles payment_intent.succeeded event', async () => {
-      prisma.payment.updateMany.mockResolvedValue({ count: 1 });
-
-      const result = await paymentsModule.handleStripeWebhook({
-        type: 'payment_intent.succeeded',
-        data: { object: { id: 'pi_12345' } },
-      });
-
-      expect(result.success).toBe(true);
-      expect(prisma.payment.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({ status: 'COMPLETED' }),
-        })
-      );
-    });
-
-    test('handles payment_intent.payment_failed event', async () => {
-      prisma.payment.updateMany.mockResolvedValue({ count: 1 });
-
-      const result = await paymentsModule.handleStripeWebhook({
-        type: 'payment_intent.payment_failed',
-        data: {
-          object: {
-            id: 'pi_12345',
-            last_payment_error: { message: 'Card declined' },
-          },
-        },
-      });
-
-      expect(result.success).toBe(true);
-      expect(prisma.payment.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({ status: 'FAILED' }),
-        })
-      );
-    });
-
-    test('handles charge.refunded event', async () => {
-      prisma.payment.updateMany.mockResolvedValue({ count: 1 });
-
-      const result = await paymentsModule.handleStripeWebhook({
-        type: 'charge.refunded',
-        data: { object: { payment_intent: 'pi_12345' } },
-      });
-
-      expect(result.success).toBe(true);
-      expect(prisma.payment.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({ status: 'REFUNDED' }),
-        })
-      );
-    });
-
-    test('ignores unhandled webhook events', async () => {
-      const result = await paymentsModule.handleStripeWebhook({
-        type: 'charge.created',
-        data: { object: {} },
-      });
-
-      expect(result.success).toBe(true);
-      expect(prisma.payment.updateMany).not.toHaveBeenCalled();
-    });
-  });
+  // Les webhooks de paiement sont gérés par routes/webhooks-geniuspay.js
+  // (et testés dans ses propres tests) : plus de handleStripeWebhook ici.
 
   describe('getDetails', () => {
     test('returns payment with booking details', async () => {
