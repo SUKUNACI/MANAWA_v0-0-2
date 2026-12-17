@@ -183,10 +183,11 @@ describe('Q106: Tax calculation — Côte d\'Ivoire', () => {
     expect(result.ttc).toBe(11800);
   });
 
-  it('calculateCommission applies 15% rate', () => {
+  // Règle métier : commission MANAWA = 8% (config/commission.js)
+  it('calculateCommission applies 8% rate', () => {
     const result = calculateCommission(10000);
-    expect(result.commissionHt).toBe(1500);
-    expect(result.commissionRate).toBe(0.15);
+    expect(result.commissionHt).toBe(800);
+    expect(result.commissionRate).toBe(0.08);
   });
 
   it('calculateCommission professional net = transaction - commission TTC', () => {
