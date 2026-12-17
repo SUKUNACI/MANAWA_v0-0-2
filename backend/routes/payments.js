@@ -251,7 +251,11 @@ router.post(
       }
 
       const paymentsModule = new PaymentsModule(prisma);
-      const refunded = await paymentsModule.refundPayment(paymentId, reason, { initiatedBy: req.user.id });
+      // refundPayment(paymentId, { reason, metadata }) : le motif doit être passé dans un objet
+      const refunded = await paymentsModule.refundPayment(paymentId, {
+        reason,
+        metadata: { initiatedBy: req.user.id },
+      });
 
       await logPaymentStatus({
         paymentId,
