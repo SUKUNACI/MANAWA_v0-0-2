@@ -36,6 +36,14 @@ jest.mock('../../middleware/auth', () => ({
       return res.status(401).json({ error: 'Token invalide' });
     }
   },
+  // routes/payments.js utilise requireRole('ADMIN') sur la route de remboursement
+  requireRole: (...roles) => (req, res, next) => {
+    const allowed = roles.flat();
+    if (!req.user || !allowed.includes(req.user.role)) {
+      return res.status(403).json({ error: 'Accès refusé' });
+    }
+    next();
+  },
 }));
 
 const prisma = require('../../config/db');
