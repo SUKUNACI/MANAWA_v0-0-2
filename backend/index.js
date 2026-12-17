@@ -205,9 +205,68 @@ app.use((req, res, next) => {
 
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 
-// Compression HTTP via le middleware éprouvé `compression` (gzip/deflate).
-// Ne pas réécrire res.write/res.end ici : cela casse certains flux, les réponses
-// sans corps et peut entrer en conflit avec la négociation Content-Encoding.
+// Q125: Brotli natif pour les réponses complètes (sans toucher aux flux).
+// Les réponses streamées via res.write restent intactes et sont laissées au
+// middleware compression pour gzip/deflate. Brotli est choisi uniquement si
+// le client l'annonce explicitement dans Accept-Encoding.
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  const acceptsBrotli = /(?:^|,)\s*br\s*(?:;\s*q=(?!0(?:\.0*)?\s*(?:,|$))[^,]*)?(?:,|$)/i.test(acceptEncoding);
+  if (!acceptsBrotli || req.method === 'HEAD') return next();
+
+  const originalWrite = res.write;
+  const originalEnd = res.end;
+  let hasStreamed = false;
+  res.write = function (...args) {
+    hasStreamed = true;
+    return originalWrite.apply(this, args);
+  };
+
+  res.end = function (chunk, encoding, callback) {
+    // Ne jamais mettre en mémoire tampon une réponse streamée, déjà encodée,
+    // sans corps, ou dont le statut interdit un corps.
+    const status = res.statusCode;
+    const alreadyEncoded = res.getHeader('Content-Encoding');
+    const noBody = req.method === 'HEAD' || status === 204 || status === 304;
+    const body = chunk == null ? Buffer.alloc(0)
+      : Buffer.isBuffer(chunk) ? chunk
+      : Buffer.from(chunk, typeof encoding === 'string' ? encoding : undefined);
+    const contentType = String(res.getHeader('Content-Type') || '');
+    const eligible = !hasStreamed && !alreadyEncoded && !noBody && body.length >= 1024 &&
+      /(?:text|json|javascript|xml|svg)/i.test(contentType);
+
+    if (!eligible) {
+      res.write = originalWrite;
+      res.end = originalEnd;
+      return originalEnd.call(this, chunk, encoding, callback);
+    }
+
+    res.write = originalWrite;
+    res.end = originalEnd;
+    const brotli = zlib.createBrotliCompress({
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+    });
+    const parts = [];
+    brotli.on('data', part => parts.push(part));
+    brotli.on('error', err => {
+      logger.warn('[Q125] Brotli compression failed; sending original response', { error: err.message });
+      if (!res.headersSent) originalEnd.call(res, body, callback);
+    });
+    brotli.on('end', () => {
+      if (res.headersSent || res.writableEnded) return;
+      const compressed = Buffer.concat(parts);
+      res.setHeader('Content-Encoding', 'br');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.removeHeader('Content-Length');
+      originalEnd.call(res, compressed, callback);
+    });
+    brotli.end(body);
+    return res;
+  };
+  next();
+});
+
+// Compression HTTP standard pour gzip/deflate; Brotli est géré ci-dessus.
 app.use(compression({
   level: 6,
   threshold: 1024,
@@ -403,54 +462,4 @@ apiV1Router.use('/badges', badgeRoutes);
 apiV1Router.use('/referrals', referralRoutes);
 apiV1Router.use('/analytics', analyticsRoutes);
 apiV1Router.use('/analytics', analyticsDistributionRoutes);
-// Q79-Q81: custom metrics, event tracking, user journey
-apiV1Router.use('/analytics', analyticsEventsRoutes);
-// Q82-Q83: funnel analysis, cohort analysis
-apiV1Router.use('/analytics', analyticsFunnelsRoutes);
-// Q84-Q86: retention, churn prediction, revenue
-apiV1Router.use('/analytics', analyticsRetentionRoutes);
-apiV1Router.use('/video-calls', videoCallRoutes);
-apiV1Router.use('/webhooks/geniuspay', webhooksGeniuspayRoutes);
-// Q120-Q124: Mobile-specific endpoints, offline support, sync, conflict resolution, delta sync
-apiV1Router.use('/mobile', mobileRoutes);
-
-// Mount versioned API routes
-app.use('/api/v1', apiV1Router);
-
-// Apply redirect middleware AFTER v1 routes to catch old /api/* paths
-app.use(apiV0Redirect);
-
-// Panel d'administration
-const prismaForIPGuard = require('./config/db');
-const fs = require('fs');
-const adminPanelDir = require('path').join(__dirname, '../backoffice');
-
-// Cache-busting : hash MD5 de dashboard.js calculé au démarrage
-let dashboardHash = 'v1';
-try {
-  const content = fs.readFileSync(require('path').join(adminPanelDir, 'dashboard.js'));
-  dashboardHash = require('crypto').createHash('md5').update(content).digest('hex').slice(0, 8);
-} catch {}
-
-// Restriction IP : lit la liste en DB (AppConfig key=admin_allowed_ips)
-const adminIPGuard = async (req, res, next) => {
-  try {
-    const row = await prismaForIPGuard.appConfig.findUnique({ where: { key: 'admin_allowed_ips' } });
-    let allowedIPs = [];
-    if (row) { try { allowedIPs = JSON.parse(row.value).map(e => e.ip); } catch {} }
-    if (allowedIPs.length === 0) return next();
-    const clientIP = (req.ip || '').replace(/^::ffff:/, '').replace(/^::1$/, '127.0.0.1');
-    if (allowedIPs.includes(clientIP)) return next();
-    logger.warn('[AdminPanel] IP refusée', { clientIP });
-    return res.status(403).send('Accès interdit');
-  } catch { return res.status(503).send('Accès temporairement indisponible'); }
-};
-
-// Auth cookie : login.html, login.js et les assets statiques (.js/.css) sont publics
-const adminPanelAuth = (req, res, next) => {
-  if (req.path === '/login.html' || req.path === '/login.js') return next();
-  if (req.path.match(/\.(js|css|png|jpg|ico|svg|woff2?)(\?.*)?$/)) return next();
-  const token = req.cookies?.adminToken;
-  if (!token) return res.redirect('/admin/login.html');
-  try {
-    const decoded = jwt.verify(
+/
